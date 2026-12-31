@@ -11,7 +11,7 @@ A band above the prompt that shows, at a glance:
 - the 5-hour and 7-day usage limits with their reset times (account-wide: a session that has no reading yet shows the last one any session saw, until that window resets);
 - **REC**: masks e-mails, IPs, tokens, passwords and your login on screen while you record or share it (`/rec on|off|add <word>|remove <word>|list`);
 - **New chat**: asks Claude to write a handoff note to `~/.claude/handoffs/` and puts the prompt for the next conversation on the clipboard;
-- a music strip for [cliamp](https://github.com/bjarneo/cliamp) radio or, on macOS, the Spotify app: play/pause, previous, next, volume, a genre list and a search field.
+- a music strip for [cliamp](https://github.com/bjarneo/cliamp) radio or the Spotify app (macOS and Windows): play/pause, previous, next, volume, a genre list and a search field.
 
 ### Skins
 
@@ -60,15 +60,16 @@ brew install bjarneo/cliamp/cliamp
 **Windows** (PowerShell, no admin rights needed)
 
 ```powershell
-$dir = "$env:LOCALAPPDATA\Programs\cliamp"
-Invoke-WebRequest https://github.com/bjarneo/cliamp/releases/latest/download/cliamp-windows-amd64.zip -OutFile "$env:TEMP\cliamp.zip"
-Expand-Archive "$env:TEMP\cliamp.zip" -DestinationPath $dir -Force
-[Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ";$dir\cliamp-windows-amd64", 'User')
+$zip = "$env:TEMP\cliamp.zip"
+Invoke-WebRequest https://github.com/bjarneo/cliamp/releases/latest/download/cliamp-windows-amd64.zip -OutFile $zip
+Expand-Archive $zip -DestinationPath "$env:TEMP\cliamp" -Force
+New-Item -ItemType Directory -Force "$HOME\go\bin" | Out-Null
+Copy-Item "$env:TEMP\cliamp\cliamp-windows-amd64\cliamp.exe" "$HOME\go\bin\"
 ```
 
-The zip holds `cliamp.exe` and the codec DLLs it needs. Open a new terminal so the new `Path` applies, then run `cliamp` and press `R` to browse radio stations. cliamp keeps its settings in `%APPDATA%\cliamp`.
+`cliamp.exe` needs no other files. The band keeps its settings and control socket in `~\.config\cliamp`, not in `%APPDATA%`: programs started by the Claude desktop app see a private copy of AppData, where the socket does not work. To use the same player from a terminal, set `CLIAMP_CONFIG_DIR` to that folder there.
 
-Optional, for YouTube, SoundCloud and AAC/Opus streams (both must be on `Path`):
+Optional, for YouTube, SoundCloud and AAC/Opus streams (both must be on `Path`; without ffmpeg the genres hold only MP3 stations):
 
 ```powershell
 winget install Gyan.FFmpeg
@@ -77,9 +78,11 @@ winget install yt-dlp.yt-dlp
 
 **Linux**: see [cliamp's install guide](https://github.com/bjarneo/cliamp#install).
 
-The band finds cliamp by itself: on macOS and Linux at `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin` or `~/go/bin`, on Windows in the folder above or `~\go\bin`, and otherwise on `Path`. If you install cliamp while Claude is open, just press ▶: the band looks for it again.
+The band finds cliamp by itself: on macOS and Linux at `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin` or `~/go/bin`, on Windows at `~\go\bin` or `%LOCALAPPDATA%\Programs\cliamp\cliamp-windows-amd64`, and otherwise on `Path`. If you install cliamp while Claude is open, just press ▶: the band looks for it again.
 
-> **Windows status.** The Windows path (finding `cliamp.exe`, starting it hidden with PowerShell `Start-Process`, the home folder from `%USERPROFILE%`) is covered by tests that simulate Windows, but has not yet been run on a real Windows machine. If something does not work, please open an issue.
+The band speaks to cliamp 2 and cliamp 3.
+
+> **Windows status.** Run on Windows 11 on 2026-12-31 with cliamp 3.1.0 and the Spotify app from the Microsoft Store: starting the radio, stations, volume, genres, and Spotify's play, pause, skip and volume. If something does not work, please open an issue.
 
 ### Music by genre
 
@@ -87,6 +90,7 @@ Under the player sit a **Genre** list and a search field; the **♫** button (ho
 
 - **cliamp radio**: the list holds cliamp's own channels and 26 genres. Any word typed in the field searches cliamp's [Radio Browser](https://www.radio-browser.info) directory by station name and loads up to 20 MP3/AAC stations (for example `country`, `polska`, `k-pop`); ⏮ ⏭ move between them. The stations go into one local cliamp playlist, `session-band genre`, rewritten on each pick. `/genre cliamp` brings back cliamp's channels.
 - **Spotify (macOS)**: with the Spotify app installed, the **⇄** button (hotkey `m`) or `/genre spotify` switches the strip to the app and pauses cliamp; `/genre cliamp` or ⇄ switches back and pauses Spotify. It drives the app through AppleScript with the app's own login, so no developer account or API key. The list holds 26 genre playlists; a pasted Spotify link (playlist, album, artist or track) plays at once. AppleScript cannot search Spotify, so any other word opens the app's own search for it. The first use may ask macOS to let Claude control Spotify.
+- **Spotify (Windows)**: the same **⇄** button, through Windows' own media controls and volume mixer, again with the app's own login. A genre or a pasted link opens in Spotify, where you press play: Windows has no way to start a playlist from outside. The volume shows after the first press of VOL − or VOL +.
 
 ### Notes
 

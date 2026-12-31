@@ -48,7 +48,7 @@ test('the band shows the project, the context, both limits and the radio as sepa
     }
   })
   on('clock.every', () => ({ value: undefined }))
-  on('fs.exists', (_, e) => ({ value: e.path === '/bin/sh' }))
+  on('fs.exists', (_, e) => ({ value: e.path.replace(/^[A-Z]:/i, '').replaceAll('\\', '/') === '/bin/sh' }))
 
   await $.session.start({ cwd: '/Users/x/my-project', surface: 'desktop', isInteractive: true })
 

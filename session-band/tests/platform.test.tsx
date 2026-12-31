@@ -25,8 +25,9 @@ for (const os of ['windows', 'macos'] as const) {
     on('session.cwd', () => ({ value: os === 'windows' ? 'C:\\work\\my-project' : '/work/my-project' }))
     on('session.usage', () => ({ value: { startedAt: Date.now(), context: { tokens: 10_000, window: 1_000_000, percent: 1 }, rateLimits: [] } }))
     // The engine resolves a path by the rules of the system the test runs on, where C:\ is not a
-    // root, so a Windows path arrives under the working directory here.
-    on('fs.exists', (_, e) => ({ value: [...files].some(f => e.path === f || e.path.endsWith(`/${f}`)) }))
+    // root, so a Windows path arrives under the working directory here; on Windows /bin/sh arrives as
+    // C:\bin\sh.
+    on('fs.exists', (_, e) => ({ value: [...files].some(f => e.path === f || e.path.endsWith(`/${f}`) || e.path.replace(/^[A-Z]:/i, '').replaceAll('\\', '/') === f) }))
     on('clock.every', () => ({ value: undefined }))
     on('clock.sleep', () => ({ value: undefined }))
     on('ui.copy', (_, e) => {

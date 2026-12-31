@@ -5,6 +5,8 @@ import type { Limit, Radio, SkinName, Source } from '../types'
 import { cased, contextBar, equalizer, nextSkin, ring, SKIN_ORDER, SKINS, VOLUME_MAX, VOLUME_MIN, volumeBar } from './hud'
 import type { Tone } from './hud'
 import { MASK, redactDeep, redactor } from './rec'
+import { controlScript, openScript, powershell, STATE_SCRIPT, volumeScript } from './spotify-windows'
+import type { WindowsControl } from './spotify-windows'
 
 const OFF: Radio = { source: 'cliamp', volumePercent: null, isRunning: false, state: 'stopped', station: null, track: null, index: null, total: null, volumeDb: 0 }
 
@@ -47,9 +49,11 @@ const CLIAMP_CHANNELS = 'https://radio.cliamp.stream/streams.m3u'
 const GENRE_PLAYLIST = 'session-band genre'
 // cliamp skipped an Opus (OGG) stream when tried on 2026-10-26; MP3 and AAC played.
 const PLAYABLE = new Set(['MP3', 'AAC', 'AAC+'])
+// On Windows cliamp 3.1.0 decodes AAC only through ffmpeg ("ffmpeg is required", 2026-12-31).
+const PLAYABLE_WITHOUT_FFMPEG = new Set(['MP3'])
 const STATIONS_PER_GENRE = 20
-// The Spotify app on macOS, driven by AppleScript: no developer account, the app's own login.
-// AppleScript cannot search, so a genre is a playlist; each title was read from its
+// The Spotify app, driven by AppleScript on macOS and by Windows' own media controls on Windows
+// (spotify-windows.ts): no developer account, the app's own login. Neither can search, so a genre is a playlist; each title was read from its
 // open.spotify.com page on 2026-10-26 (all Spotify's own but "soul & funk", by Digster).
 const SPOTIFY_GENRES: [name: string, playlist: string][] = [
   ['lofi', '37i9dQZF1DWWQRwui0ExPn'], // lofi beats
@@ -81,6 +85,15 @@ const SPOTIFY_GENRES: [name: string, playlist: string][] = [
 ]
 const SPOTIFY_LINK = /(?:open\.spotify\.com\/(?:intl-[a-z]+\/)?|spotify:)(playlist|album|artist|track)[/:]([A-Za-z0-9]+)/
 const SPOTIFY_VOLUME_STEP = 10
+// The Microsoft Store app, then the one from Spotify's own installer.
+const WINDOWS_SPOTIFY = ['~\\AppData\\Local\\Packages\\SpotifyAB.SpotifyMusic_zpdnekdrzrea0', '~\\AppData\\Roaming\\Spotify\\Spotify.exe']
+const WINDOWS_CONTROLS: Record<string, WindowsControl> = {
+  play: 'TryPlayAsync',
+  pause: 'TryPauseAsync',
+  playpause: 'TryTogglePlayPauseAsync',
+  'next track': 'TrySkipNextAsync',
+  'previous track': 'TrySkipPreviousAsync',
+}
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
 
@@ -153,7 +166,7 @@ async function locate($: Engine) {
   // The repository's own folder, also from a worktree (its common dir is <repo>/.git).
   const common = await run(['rev-parse', '--path-format=absolute', '--git-common-dir'])
   const folder = common.exitCode === 0 ? common.stdout.trim().replace(/\/\.git\/?$/, '') : cwd
-  const project = folder.split('/').filter(Boolean).pop() ?? folder
+  const project = folder.split(/[\\/]/).filter(Boolean).pop() ?? folder
   const head = await run(['rev-parse', '--abbrev-ref', 'HEAD'])
   const branch = head.exitCode === 0 ? head.stdout.trim() : null
   const current = await read($, place)
@@ -162,8 +175,38 @@ async function locate($: Engine) {
   }
 }
 
-// cliamp's `remote state` snapshot (v2.3.0): `track` carries the song (title, artist,
-// station), `logical_track` the channel, plus `index`, `total` and `volume` in dB.
+// Which remote protocol the running cliamp speaks, read from the shape of its state: version 3
+// (cliamp 3) dropped version 2 and renamed its methods (cliamp docs/upgrading-ipc-v3.md).
+let isProtocol3 = false
+
+// Every cliamp call goes through here. On Windows the desktop app's child processes see a private
+// copy of AppData, where cliamp's control socket cannot be opened ("An invalid argument was
+// supplied", 2026-12-31), so its folder is set to one outside AppData.
+async function runCliamp($: Engine, args: string[], timeoutMs: number) {
+  const h = await getHost($)
+  return $.process.run([h.cliamp, ...args], { timeoutMs, env: cliampEnv(h) })
+}
+
+function cliampEnv(h: Host): Record<string, string> {
+  return h.os === 'windows' && h.home !== '' ? { CLIAMP_CONFIG_DIR: `${h.home}\\.config\\cliamp` } : {}
+}
+
+// `cliamp remote state` in one shape: `track` carries the song (title, artist, station),
+// `logical_track` the channel, plus `index`, `total` and `volume` in dB. Version 2 wraps it in
+// `snapshot`; version 3 groups it into player, track, queue and settings.
+function snapshotOf(answer: any) {
+  isProtocol3 = answer.snapshot === undefined
+  if (!isProtocol3) return answer.snapshot ?? {}
+  return {
+    state: answer.player?.state,
+    track: answer.track,
+    logical_track: answer.queue?.current,
+    index: answer.queue?.index,
+    total: answer.queue?.length,
+    volume: answer.settings?.volume,
+  }
+}
+
 async function readRadio($: Engine) {
   const next = (await read($, source)) === 'spotify' ? await readSpotify($) : await readCliamp($)
   const current = await read($, radio)
@@ -174,9 +217,9 @@ async function readRadio($: Engine) {
 
 async function readCliamp($: Engine): Promise<Radio> {
   try {
-    const r = await $.process.run([(await getHost($)).cliamp, 'remote', 'state'], { timeoutMs: 5000 })
+    const r = await runCliamp($, ['remote', 'state'], 5000)
     if (r.exitCode === 0) {
-      const s = JSON.parse(r.stdout).snapshot ?? {}
+      const s = snapshotOf(JSON.parse(r.stdout))
       const song = s.track?.artist && s.track?.title ? `${s.track.artist} - ${s.track.title}` : (s.track?.stream_title ?? null)
       return {
         ...OFF,
@@ -211,7 +254,33 @@ async function spotify($: Engine, lines: string[]): Promise<string | null> {
   return r?.exitCode === 0 ? r.stdout.trim() : null
 }
 
+const isWindows = async ($: Engine) => (await getHost($)).os === 'windows'
+
+// Runs one of spotify-windows.ts's scripts: what it printed, or null when it failed.
+async function windowsSpotify($: Engine, script: string): Promise<string | null> {
+  const r = await $.process.run(powershell(script), { timeoutMs: 20_000 }).catch(() => null)
+  return r?.exitCode === 0 ? r.stdout.trim() : null
+}
+
+async function readWindowsSpotify($: Engine): Promise<Radio> {
+  const off: Radio = { ...OFF, source: 'spotify' }
+  const out = await windowsSpotify($, STATE_SCRIPT)
+  if (out === null || out === 'off') return off
+  const [state = 'paused', artist = '', name = ''] = out.split('\t')
+  // The mixer is asked only when a volume button is pressed; between presses its last answer stays.
+  const last = await read($, radio)
+  return {
+    ...off,
+    isRunning: true,
+    state,
+    station: 'Spotify',
+    track: name === '' ? null : artist === '' ? name : `${artist} - ${name}`,
+    volumePercent: last.source === 'spotify' ? last.volumePercent : null,
+  }
+}
+
 async function readSpotify($: Engine): Promise<Radio> {
+  if (await isWindows($)) return readWindowsSpotify($)
   const off: Radio = { ...OFF, source: 'spotify' }
   const out = await spotify($, SPOTIFY_STATE)
   if (out === null || out === 'off') return off
@@ -237,18 +306,25 @@ async function detectHost($: Engine): Promise<Host> {
   const os = (await $.fs.exists('/bin/sh')) ? 'unix' : 'windows'
   const argv = os === 'unix' ? ['/bin/sh', '-c', 'printf %s "$HOME"'] : ['cmd.exe', '/d', '/c', 'echo %USERPROFILE%']
   const home = await $.process.run(argv, { timeoutMs: 5000 }).then(r => (r.exitCode === 0 ? r.stdout.trim() : ''), () => '')
-  // Spotify is offered where AppleScript can drive its app: macOS with the app installed.
-  const hasSpotify = (await $.fs.exists('/usr/bin/osascript')) && (await $.fs.exists('/Applications/Spotify.app'))
+  // Spotify is offered where its app can be driven: macOS and Windows, with the app installed.
+  const hasSpotify =
+    os === 'windows'
+      ? home !== '' && (await firstExisting($, WINDOWS_SPOTIFY, home)) !== null
+      : (await $.fs.exists('/usr/bin/osascript')) && (await $.fs.exists('/Applications/Spotify.app'))
   return { os, home, cliamp: await findCliamp($, os, home), hasSpotify }
 }
 
-async function findCliamp($: Engine, os: Host['os'], home: string): Promise<string> {
-  for (const candidate of os === 'unix' ? UNIX_CLIAMP : WINDOWS_CLIAMP) {
+async function firstExisting($: Engine, candidates: string[], home: string): Promise<string | null> {
+  for (const candidate of candidates) {
     if (candidate.startsWith('~') && home === '') continue
     const path = candidate.replace(/^~/, home)
     if (await $.fs.exists(path)) return path
   }
-  return os === 'unix' ? 'cliamp' : 'cliamp.exe'
+  return null
+}
+
+async function findCliamp($: Engine, os: Host['os'], home: string): Promise<string> {
+  return (await firstExisting($, os === 'unix' ? UNIX_CLIAMP : WINDOWS_CLIAMP, home)) ?? (os === 'unix' ? 'cliamp' : 'cliamp.exe')
 }
 
 async function getHost($: Engine): Promise<Host> {
@@ -257,14 +333,16 @@ async function getHost($: Engine): Promise<Host> {
 }
 
 async function cliamp($: Engine, args: string[], settleMs: number) {
-  await $.process.run([(await getHost($)).cliamp, ...args], { timeoutMs: 5000 }).catch(() => undefined)
+  await runCliamp($, args, 5000).catch(() => undefined)
   await $.clock.sleep(settleMs)
   await readRadio($)
 }
 
 async function spotifyDo($: Engine, command: string, settleMs: number) {
-  // `tell` opens the app when it is closed, which is what ▶ means.
-  await spotify($, [`tell application "Spotify" to ${command}`])
+  // Both open the app when it is closed, which is what ▶ means.
+  const control = WINDOWS_CONTROLS[command]
+  if (!(await isWindows($))) await spotify($, [`tell application "Spotify" to ${command}`])
+  else if (control !== undefined) await windowsSpotify($, controlScript(control))
   await $.clock.sleep(settleMs)
   await readRadio($)
 }
@@ -304,17 +382,29 @@ async function startDaemon($: Engine) {
           '-Command',
           `Start-Process -WindowStyle Hidden -FilePath '${h.cliamp.replaceAll("'", "''")}' -ArgumentList '--daemon','--auto-play'`,
         ]
-  await $.process.run(argv, { timeoutMs: 10_000 }).catch(() => undefined)
+  await $.process.run(argv, { timeoutMs: 10_000, env: cliampEnv(h) }).catch(() => undefined)
   await $.clock.sleep(1500)
   await readRadio($)
 }
 
-// A v2 IPC operation's result, or null when cliamp is not running or the job failed.
-async function remote($: Engine, operation: string, params: object): Promise<Record<string, unknown> | null> {
-  const argv = [(await getHost($)).cliamp, 'remote', 'call', operation, '--params', JSON.stringify(params), '--wait']
+// The version 2 name and parameters of each method used here, for a cliamp before 3.
+const PROTOCOL_2: Record<string, (params: any) => [operation: string, params: object]> = {
+  'playlist.create': p => ['playlist.create', { provider: p.provider, playlist: p.name }],
+  'queue.load': p => ['load', p],
+  'queue.add': p => ['url.load', { path: p.paths[0], play: p.play }],
+  'player.play': p => ['play', p],
+}
+
+// A remote call's result, or null when cliamp is not running or the call failed. Version 3 answers
+// with the result itself; version 2 with a job, which `--wait` waits for.
+async function remote($: Engine, method: string, params: object): Promise<Record<string, unknown> | null> {
+  const [name, sent] = isProtocol3 ? [method, params] : (PROTOCOL_2[method]?.(params) ?? [method, params])
+  const args = ['remote', 'call', name, '--params', JSON.stringify(sent)]
   try {
-    const r = await $.process.run(argv, { timeoutMs: 20_000 })
-    const job = r.exitCode === 0 ? JSON.parse(r.stdout).job : null
+    const r = await runCliamp($, isProtocol3 ? args : [...args, '--wait'], 20_000)
+    if (r.exitCode !== 0) return null
+    if (isProtocol3) return r.stdout.trim() === '' ? {} : (JSON.parse(r.stdout) ?? {})
+    const job = JSON.parse(r.stdout).job
     return job?.state === 'succeeded' ? (job.result ?? {}) : null
   } catch {
     return null
@@ -344,7 +434,8 @@ async function switchSource($: Engine): Promise<string> {
   const to: Source = from === 'spotify' ? 'cliamp' : 'spotify'
   const playing = await read($, radio)
   if (from === 'cliamp' && playing.isRunning && playing.state === 'playing') await cliamp($, ['pause'], 0)
-  if (from === 'spotify') await spotify($, ['if application "Spotify" is running then tell application "Spotify" to pause'])
+  if (from === 'spotify' && (await isWindows($))) await windowsSpotify($, controlScript('TryPauseAsync'))
+  else if (from === 'spotify') await spotify($, ['if application "Spotify" is running then tell application "Spotify" to pause'])
   await setSource($, to)
   if (to === 'spotify') await spotifyDo($, 'play', 800)
   else if ((await readCliamp($)).isRunning) await cliamp($, ['play'], 500)
@@ -354,16 +445,30 @@ async function switchSource($: Engine): Promise<string> {
 
 async function tuneSpotify($: Engine, uri: string, label: string): Promise<string> {
   if ((await read($, source)) !== 'spotify') await switchSource($)
+  if (await isWindows($)) {
+    const isOpen = (await windowsSpotify($, openScript(uri))) !== null
+    if (!isOpen) return `Could not open ${label} in Spotify.`
+    await setGenre($, label)
+    return `${label} is open in Spotify: press play there. Windows gives no way to start a playlist from here.`
+  }
   // The URI is built from SPOTIFY_GENRES or SPOTIFY_LINK's letters and digits, never raw text.
   await spotifyDo($, `play track "${uri}"`, 1200)
   await setGenre($, label)
   return `Spotify: ${label}. ⏮ ⏭ switch tracks.`
 }
 
-// AppleScript cannot search Spotify, so a word that is no listed genre opens the app's search.
+// Neither system can search Spotify from outside, so a word that is no listed genre opens the app's search.
 async function spotifySearch($: Engine, word: string): Promise<string> {
-  await $.process.run(['/usr/bin/open', `spotify:search:${encodeURIComponent(word)}`], { timeoutMs: 10_000 }).catch(() => undefined)
+  const uri = `spotify:search:${encodeURIComponent(word)}`
+  if (await isWindows($)) await windowsSpotify($, openScript(uri))
+  else await $.process.run(['/usr/bin/open', uri], { timeoutMs: 10_000 }).catch(() => undefined)
   return `"${word}" is not on the band's Spotify list; its search is open in the Spotify app.`
+}
+
+async function playableCodecs($: Engine): Promise<Set<string>> {
+  if (!(await isWindows($))) return PLAYABLE
+  const hasFfmpeg = await $.process.run(['ffmpeg', '-version'], { timeoutMs: 5000 }).then(r => r.exitCode === 0, () => false)
+  return hasFfmpeg ? PLAYABLE : PLAYABLE_WITHOUT_FFMPEG
 }
 
 // Searches Radio Browser through cliamp for the word, writes the stations into one local playlist
@@ -373,17 +478,18 @@ async function tuneGenre($: Engine, word: string): Promise<string> {
   // radio-browser.info resets a connection now and then (seen 2026-10-26); a second try got through.
   const search = () => remote($, 'provider.search', { provider: 'radio', query: word, limit: 60 })
   const found = (await search()) ?? (await search())
+  const playable = await playableCodecs($)
   const seen = new Set<string>()
-  const stations = ((found?.tracks ?? []) as Station[])
-    .filter(t => PLAYABLE.has(String(t.provider_meta?.['radio.codec'] ?? '').toUpperCase()))
+  const stations = ((found?.items ?? found?.tracks ?? []) as Station[])
+    .filter(t => playable.has(String(t.provider_meta?.['radio.codec'] ?? '').toUpperCase()))
     .filter(t => !seen.has(t.title.toLowerCase()) && seen.add(t.title.toLowerCase()))
     .slice(0, STATIONS_PER_GENRE)
     .map(t => ({ title: t.title, path: t.path, stream: true }))
   if (stations.length === 0) return found === null ? 'The station directory did not answer; try again in a moment.' : `No stations found for "${word}".`
-  await remote($, 'playlist.create', { provider: 'local', playlist: GENRE_PLAYLIST })
+  await remote($, 'playlist.create', { provider: 'local', name: GENRE_PLAYLIST })
   const isSaved = await remote($, 'playlist.replace', { provider: 'local', playlist: GENRE_PLAYLIST, tracks: stations })
-  if (isSaved === null || (await remote($, 'load', { playlist: GENRE_PLAYLIST })) === null) return `Could not load the "${word}" stations.`
-  await remote($, 'play', {})
+  if (isSaved === null || (await remote($, 'queue.load', { playlist: GENRE_PLAYLIST })) === null) return `Could not load the "${word}" stations.`
+  await remote($, 'player.play', {})
   await setGenre($, word)
   await $.clock.sleep(1500)
   await readRadio($)
@@ -393,7 +499,7 @@ async function tuneGenre($: Engine, word: string): Promise<string> {
 async function tuneCliamp($: Engine): Promise<string> {
   if (!(await read($, radio)).isRunning) await startDaemon($)
   await remote($, 'queue.clear', {})
-  if ((await remote($, 'url.load', { path: CLIAMP_CHANNELS, play: true })) === null) return 'Could not load the cliamp channels.'
+  if ((await remote($, 'queue.add', { paths: [CLIAMP_CHANNELS], play: true })) === null) return 'Could not load the cliamp channels.'
   await setGenre($, null)
   await $.clock.sleep(1500)
   await readRadio($)
@@ -444,6 +550,11 @@ async function runGenre($: Engine, args: string): Promise<string> {
 
 async function changeVolume($: Engine, direction: 1 | -1) {
   const current = await read($, radio)
+  if (current.source === 'spotify' && (await isWindows($))) {
+    const level = await windowsSpotify($, volumeScript(direction * SPOTIFY_VOLUME_STEP))
+    if (level !== null && level !== '') await update($, radio, r => ({ ...r, volumePercent: Number(level) }))
+    return
+  }
   if (current.source === 'spotify') {
     const target = Math.max(0, Math.min(100, (current.volumePercent ?? 0) + direction * SPOTIFY_VOLUME_STEP))
     await spotifyDo($, `set sound volume to ${target}`, 200)
@@ -668,6 +779,8 @@ export const register: Register = on => {
       label: value === 'cliamp' ? 'cliamp channels' : value,
     }))
     const channel = r.index === null || r.total === null ? `${w.channel} --` : `${w.channel} ${pad(r.index + 1)}/${pad(r.total)}`
+    // On Windows Spotify's volume is unknown until a volume button asks for it.
+    const playerDetail = r.volumePercent !== null ? `${r.volumePercent}%` : isSpotify ? null : `${channel} · ${r.volumeDb > 0 ? '+' : ''}${r.volumeDb} dB`
     const cacheLeft = lastTurn === 0 ? null : Math.round((lastTurn + CACHE_TTL_MS - nowMs) / 60_000)
     const cacheTone: Tone = cacheLeft === null ? 'idle' : cacheLeft <= 0 ? 'alarm' : cacheLeft <= 15 ? 'warn' : 'ok'
     const isHandoffTime = tokens !== null && tokens >= WARN_AT
@@ -775,11 +888,11 @@ export const register: Register = on => {
           </Text>
           {r.isRunning && (
             <Text color={k.dim} mono={k.mono} size="footnote">
-              {isPlaying ? <Text color={k.rec}>{w.onAir}</Text> : w.paused} · {r.volumePercent === null ? `${channel} · ${r.volumeDb > 0 ? '+' : ''}${r.volumeDb} dB` : `${r.volumePercent}%`}
+              {isPlaying ? <Text color={k.rec}>{w.onAir}</Text> : w.paused}{playerDetail === null ? '' : ` · ${playerDetail}`}
             </Text>
           )}
           {r.isRunning && art(equalizer(k, isPlaying), 'Equalizer', 66, 24)}
-          {r.isRunning && art(volumeBar(k, volumeLevelDb), 'Volume', 70, 14)}
+          {r.isRunning && playerDetail !== null && art(volumeBar(k, volumeLevelDb), 'Volume', 70, 14)}
           <Box flexDirection="row" gap="xs">
             <Button key="genre" hotkey="g" label="Next genre" onPress={async () => $.ui.toast(await nextGenre($))}>
               <Text color={k.info} mono={k.mono}>

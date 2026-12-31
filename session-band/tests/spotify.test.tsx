@@ -42,7 +42,7 @@ test('the band switches to Spotify, plays a listed genre or a pasted link, and s
   })
   on('clock.every', () => ({ value: undefined }))
   on('clock.sleep', () => ({ value: undefined }))
-  on('fs.exists', (_, e) => ({ value: ['/bin/sh', '/usr/bin/osascript', '/Applications/Spotify.app'].includes(e.path) }))
+  on('fs.exists', (_, e) => ({ value: ['/bin/sh', '/usr/bin/osascript', '/Applications/Spotify.app'].includes(e.path.replace(/^[A-Z]:/i, '').replaceAll('\\', '/')) }))
 
   await $.session.start({ cwd: '/Users/ann/my-project', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' } as unknown as MountTarget<'terminal', 'AbovePrompt'>)

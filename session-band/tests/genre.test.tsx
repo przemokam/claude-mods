@@ -35,7 +35,7 @@ test('/genre jazz loads the playable jazz stations into one playlist and the ban
   })
   on('clock.every', () => ({ value: undefined }))
   on('clock.sleep', () => ({ value: undefined }))
-  on('fs.exists', (_, e) => ({ value: e.path === '/bin/sh' }))
+  on('fs.exists', (_, e) => ({ value: e.path.replace(/^[A-Z]:/i, '').replaceAll('\\', '/') === '/bin/sh' }))
 
   await $.session.start({ cwd: '/Users/ann/my-project', surface: 'desktop', isInteractive: true })
   expect((await $.command.run({ command: 'genre', args: 'Jazz' } as never)) as unknown).toMatchObject({ text: 'jazz: 2 stations. ⏮ ⏭ switch between them.' })

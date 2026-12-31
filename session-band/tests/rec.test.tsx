@@ -56,7 +56,7 @@ test('the REC button masks a reply on screen; turning it off shows it again', as
       : { value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } },
   )
   on('clock.every', () => ({ value: undefined }))
-  on('fs.exists', (_, e) => ({ value: e.path === '/bin/sh' }))
+  on('fs.exists', (_, e) => ({ value: e.path.replace(/^[A-Z]:/i, '').replaceAll('\\', '/') === '/bin/sh' }))
   on('ui.render', ($, e) => {
     const { Text } = $.ui.resolve(e)
     return <Text>{(e.props as { text?: string }).text ?? ''}</Text>

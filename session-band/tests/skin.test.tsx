@@ -33,7 +33,7 @@ test('the skin button and /skin switch the band live, keep every control and rem
     return ok(JSON.stringify({ snapshot: { state: 'playing', track: { title: 'Divine', artist: '1000 Handz', station: 'EDM' }, index: 3, total: 15, volume: -21 } }))
   })
   on('clock.every', () => ({ value: undefined }))
-  on('fs.exists', (_, e) => ({ value: e.path === '/bin/sh' }))
+  on('fs.exists', (_, e) => ({ value: e.path.replace(/^[A-Z]:/i, '').replaceAll('\\', '/') === '/bin/sh' }))
 
   await $.session.start({ cwd: '/Users/x/MyProject', surface: 'desktop', isInteractive: true })
 
